@@ -10,6 +10,15 @@
     width: 300px;
     image-orientation: from-image;
 }
+.photo-list a {
+  color: LinkText;
+  text-decoration: underline;
+}
+
+.photo-list a:hover,
+.photo-list a:focus-visible {
+  text-decoration-thickness: 2px;
+}
 .photo {
   position: fixed;
   left: 0;
