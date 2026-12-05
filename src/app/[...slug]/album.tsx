@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react";
-import { deleteFileList, deletePhoto, importKey, loadFileList, loadImage, pushFileList, putImage, storage } from "../../lib/firebase";
+import { deletePhoto, importKey, loadFileList, loadImage, putFileList, putImage } from "../../lib/firebase";
 import { DecryptedImage } from "@/lib/decrypted-image";
 import styles from './page.module.css'
 import { JobQueue } from "@/lib/job-queue";
@@ -14,11 +14,10 @@ export default function Album({ params }: { params: { slug: string[] } }) {
   const album_id = params.slug[0];
   const photo_id = params.slug[1];
 
-  const readQueue = useRef(new JobQueue('read'));
-  const cryptoQueue = useRef(new JobQueue('crypto'));
-  const uploadQueue = useRef(new JobQueue('upload'));
+  const updateQueue = useRef(new JobQueue('album'));
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [fileList, setFileList] = useState<string[]>([]);
   const [imageList, setImageList] = useState<DecryptedImage[]>([]);
   const [currentImage, setCurrentImage] = useState<DecryptedImage | null>();
@@ -67,28 +66,34 @@ export default function Album({ params }: { params: { slug: string[] } }) {
   // アルバムの読込
   useEffect(() => {
     const hash = window.location.hash.substring(3);
-    async function load() {
+    let active = true;
+    updateQueue.current.enqueue(async () => {
+      if (!active) return;
+      setLoading(true);
+      setLoadError('');
       try {
-        setLoading(true);
         const key = await importKey(hash);
-        const fileList = await loadFileList(album_id, key);
-        setFileList(fileList);
-        // ファイルリストから順次画像を読み込む
-        // NOTE: Promise.allすると全てを読み込むまで反映しないので良くない
-        fileList.forEach(async name => {
-          const image = await loadImage(album_id, name, key);
-          setImageList(prev => {
-            const images = [...prev, image];
-            // fileListによって定義された順番になるようにソートする
-            return fileList.map(name => images.filter(i => i.name === name)[0]).filter(i => i);
-          });
-        });
-      } catch (e) {
-
+        const names = Array.from(new Set(await loadFileList(album_id, key)));
+        if (!active) return;
+        setFileList(names);
+        setImageList([]);
+        await Promise.all(names.map(async name => {
+          try {
+            const image = await loadImage(album_id, name, key);
+            if (active) setImageList(prev => [...prev, image].sort(
+              (a, b) => names.indexOf(a.name) - names.indexOf(b.name)
+            ));
+          } catch {
+            if (active) setLoadError(`${name} を読み込めませんでした。`);
+          }
+        }));
+      } catch {
+        if (active) setLoadError('画像一覧を読み込めませんでした。');
+      } finally {
+        if (active) setLoading(false);
       }
-      setLoading(false);
-    }
-    load();
+    });
+    return () => { active = false; };
   }, [album_id]);
 
   // 単一フォトの読込
@@ -117,87 +122,61 @@ export default function Album({ params }: { params: { slug: string[] } }) {
     append(Array.from(files));
   }
 
-  // CloudStorageへのファイル追加処理
   function append(files: File[]) {
-
+    const hash = window.location.hash.substring(3);
     for (const file of files) {
-      if (fileList.includes(file.name)) {
-        alert(`${file.name}はすでに追加されています`);
-        return
-      }
-    }
+      updateQueue.current.enqueue(async () => {
+        try {
+          const key = await importKey(hash);
+          const names = new Set(await loadFileList(album_id, key));
+          if (names.has(file.name)) {
+            alert(`${file.name}はすでに追加されています`);
+            return;
+          }
 
-    Array.from(files).forEach(file => {
-      read(file);
-    });
-  }
-
-  // ファイル読込
-  function read(file: File) {
-    readQueue.current.enqueue(async () => {
-      const buffer = await new Promise<ArrayBuffer>(resolve => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result as ArrayBuffer);
-        reader.readAsArrayBuffer(file);
+          const buffer = await file.arrayBuffer();
+          const mime = filetypeinfo(Buffer.from(buffer))[0]?.mime;
+          if (!mime) throw new Error(`fileType unknown: ${file.name}`);
+          const iv = window.crypto.getRandomValues(new Uint8Array(12));
+          const encrypted = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, buffer);
+          const image = new DecryptedImage(file.name, buffer);
+          await putImage(album_id, file.name, concat(iv.buffer, encrypted), mime);
+          const newFileList = Array.from(names.add(file.name));
+          await putFileList(album_id, newFileList, key);
+          setFileList(newFileList);
+          setImageList(prev => [...prev, image]);
+        } catch {
+          alert(`${file.name} をアルバムに追加できませんでした。`);
+        }
       });
-      crypto({name: file.name, buffer});
-    });
+    }
   }
 
-  // 暗号化
-  function crypto(file: {name: string, buffer: ArrayBuffer}) {
-    cryptoQueue.current.enqueue(async () => {
-      const hash = window.location.hash.substring(3);
-      const key = await importKey(hash);
-      const iv = window.crypto.getRandomValues(new Uint8Array(12));
-      const encrypted = await window.crypto.subtle.encrypt({
-        name: 'AES-GCM',
-        iv: iv,
-      }, key, file.buffer);
-
-      upload({...file, encryptedBuffer: concat(iv.buffer as ArrayBuffer, encrypted)});
-    });
-  }
-
-  // アップロード
-  function upload(file: {name: string, buffer: ArrayBuffer, encryptedBuffer: ArrayBuffer}) {
-    uploadQueue.current.enqueue(async () => {
-      const mime = filetypeinfo(Buffer.from(file.buffer))[0].mime;
-      if (!mime) throw new Error(`fileType unknown: ${file.name}`);
-      await putImage(album_id, file.name, file.encryptedBuffer, mime);
-      await appendFileList(file.name);
-      setImageList(prev => [...prev, new DecryptedImage(file.name, file.buffer)]);
-    });
-  }
-
-  // ファイルリストの更新
-  async function appendFileList(name: string) {
-    // 重複排除
-    setFileList(prev =>  [...prev, name].filter((x, i, self) => self.indexOf(x) === i));
-    await updateFileList(name);
-  }
-
-  // メタデータの更新
-  async function updateFileList(newFile: string) {
-    const hash = window.location.hash.substring(3);
-    const key = await importKey(hash);
-    await pushFileList(album_id, newFile, key);
-  }
-
-  // ファイルの削除
-  async function deleteImage(image: DecryptedImage) {
-    const b = confirm(`${image.name}を削除しますか？`);
-    if (!b) return;
-
-    await deletePhoto(album_id, image.name);
-    setImageList(prev => prev.filter(i => i.name !== image.name));
-
-    const newFileList = fileList.filter(name => name !== image.name);
-    setFileList(newFileList);
+  function deleteImage(image: DecryptedImage) {
+    if (!confirm(`${image.name}を削除しますか？`)) return;
 
     const hash = window.location.hash.substring(3);
-    const key = await importKey(hash);
-    await deleteFileList(album_id, image.name, key);
+    updateQueue.current.enqueue(async () => {
+      try {
+        const key = await importKey(hash);
+        const names = new Set(await loadFileList(album_id, key));
+        const listed = names.delete(image.name);
+        const newFileList = Array.from(names);
+        if (listed) await putFileList(album_id, newFileList, key);
+        setFileList(newFileList);
+        setImageList(prev => prev.filter(i => i.name !== image.name));
+        if (!listed) return;
+      } catch {
+        alert(`${image.name} を画像一覧から削除できませんでした。`);
+        return;
+      }
+
+      try {
+        await deletePhoto(album_id, image.name);
+      } catch {
+        alert(`${image.name} を一覧から削除しましたが、画像本体を削除できませんでした。`);
+      }
+    });
   }
 
   // すべての画像をzipしてダウンロード
@@ -229,6 +208,7 @@ export default function Album({ params }: { params: { slug: string[] } }) {
         <input type="checkbox" checked={showPhotoDetail} onChange={() => setShowPhotoDetail(prev => !prev)} />
         写真詳細
       </label>
+      {loadError && <p role="alert">{loadError}</p>}
       <ul>
         <li>読み込み処理中: {loading ? "Loading" : ""}</li>
         <li>全画像数: {fileList.length}</li>

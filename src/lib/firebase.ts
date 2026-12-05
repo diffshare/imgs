@@ -23,26 +23,33 @@ export const storage = getStorage();
 export async function loadFileList(album_id: string, key: CryptoKey): Promise<string[]> {
   if (!key || !album_id) {
     throw new Error("key or album_id not found");
-  } // idと鍵の双方が存在しないと
-  // try {
+  }
   const filelistRef = ref(storage, album_id + '/filelist');
-  // this.hasFileList = false;
-  const url = await getDownloadURL(filelistRef);
-  // this.hasFileList = true;
-  const response = await (await fetch(url)).arrayBuffer();
-  const iv = response.slice(0, 12);
-  const data = response.slice(12);
-  // this.validFileList = false;
-  const decrypted = await window.crypto.subtle.decrypt({
-    name: 'AES-GCM',
-    iv: iv
-  }, key, data);
-  // this.validFileList = true;
-  const textDecoder = new TextDecoder("utf-16");
-  const json = textDecoder.decode(decrypted);
-  console.log({ json });
-  const fileList = JSON.parse(json);
+  let url: string;
+  try {
+    url = await getDownloadURL(filelistRef);
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error &&
+        error.code === 'storage/object-not-found') {
+      return [];
+    }
+    throw error;
+  }
+
+  const decrypted = await downloadAndDecrypt(url, key);
+  const fileList: unknown = JSON.parse(new TextDecoder('utf-16').decode(decrypted));
+  if (!Array.isArray(fileList) || !fileList.every(name => typeof name === 'string')) {
+    throw new Error('Invalid file list');
+  }
   return fileList;
+}
+
+async function downloadAndDecrypt(url: string, key: CryptoKey) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Download failed (HTTP ${response.status})`);
+  const buffer = await response.arrayBuffer();
+  const iv = buffer.slice(0, 12);
+  return window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, buffer.slice(12));
 }
 
 export async function loadImage(album_id: string, name: string, key: CryptoKey) {
@@ -51,13 +58,7 @@ export async function loadImage(album_id: string, name: string, key: CryptoKey) 
   }
   const imageRef = ref(storage, album_id + '/' + name);
   const url = await getDownloadURL(imageRef);
-  const buffer = await (await fetch(url)).arrayBuffer();
-  const iv = buffer.slice(0, 12);
-  const data = buffer.slice(12);
-  const dec = await window.crypto.subtle.encrypt({
-    name: 'AES-GCM',
-    iv: iv,
-  }, key, data);
+  const dec = await downloadAndDecrypt(url, key);
 
   // rotateの判断はDecryptedImageのコンストラクタで行う
   return new DecryptedImage(name, dec);
@@ -106,55 +107,16 @@ export async function putImage(album_id: string, name: string, encryptedBuffer: 
   await uploadBytes(imageRef, encryptedBuffer, { contentType });
 }
 
-// filelistに追加
-export async function pushFileList(album_id: string, file: string, cryptoKey: CryptoKey) {
-  let json: string;
-  let newFileList: string[] = [];
-  try {
-    const fileList = await loadFileList(album_id, cryptoKey);
-    newFileList = [...fileList, file];
-    json = JSON.stringify(newFileList);
-  } catch {
-    // 存在しない場合は上書きする
-    newFileList = [file];
-    json = JSON.stringify(newFileList);
-  }
-
+export async function putFileList(album_id: string, fileList: string[], cryptoKey: CryptoKey) {
+  const json = JSON.stringify(fileList);
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const decrypted = await window.crypto.subtle.encrypt({
+  const encrypted = await window.crypto.subtle.encrypt({
     name: 'AES-GCM',
-    iv: iv,
-  }, cryptoKey, stringToBuffer(json) as ArrayBuffer);
+    iv,
+  }, cryptoKey, stringToBuffer(json));
 
   const albumRef = ref(storage, `${album_id}/filelist`);
-  await uploadBytes(albumRef, concat(iv.buffer as ArrayBuffer, decrypted));
-
-  return newFileList;
-}
-
-// filelistから削除
-export async function deleteFileList(album_id: string, file: string, cryptoKey: CryptoKey) {
-  let json: string;
-  let newFileList: string[];
-  try {
-    const fileList = await loadFileList(album_id, cryptoKey);
-    newFileList = fileList.filter(name => name !== file);
-    json = JSON.stringify(newFileList);
-  } catch {
-    // 存在しない場合は何もしない
-    return null;
-  }
-
-  const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const decrypted = await window.crypto.subtle.encrypt({
-    name: 'AES-GCM',
-    iv: iv,
-  }, cryptoKey, stringToBuffer(json) as ArrayBuffer);
-
-  const albumRef = ref(storage, `${album_id}/filelist`);
-  await uploadBytes(albumRef, concat(iv.buffer as ArrayBuffer, decrypted));
-
-  return newFileList;
+  await uploadBytes(albumRef, concat(iv.buffer, encrypted));
 }
 
 export async function deletePhoto(album_id: string, name: string) {
